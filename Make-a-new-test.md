@@ -1,561 +1,551 @@
-# Building a New Route: Step by Step
+# Testing: Practical Guide
 
-A complete walkthrough of adding an endpoint to the FastAPI application, from database model to HTTP response.
+A complete walkthrough of writing, running, and debugging tests across unit and integration layers.
 
 ## Quick Navigation
 
-* [The Big Picture](#the-big-picture)
-* [Example: Message Bookmarks](#example-message-bookmarks)
-* [Step 1: Database Model](#step-1-database-model)
-* [Step 2: Repository](#step-2-repository)
-* [Step 3: DTO (Data Transfer Object)](#step-3-dto-data-transfer-object)
-* [Step 4: Schemas (HTTP Contract)](#step-4-schemas-http-contract)
-* [Step 5: Service (Business Logic)](#step-5-service-business-logic)
-* [Step 6: Dependency Injection](#step-6-dependency-injection)
-* [Step 7: Route (HTTP Endpoint)](#step-7-route-http-endpoint)
-* [Testing It Out](#testing-it-out)
-* [Checklist: Did You Cover Everything?](#checklist-did-you-cover-everything)
-* [Common Patterns & Gotchas](#common-patterns--gotchas)
+* [Quick Start](#quick-start)
+* [Writing Your First Test](#writing-your-first-test)
+* [Running the Test](#running-the-test)
+* [Test Anatomy: Arrange-Act-Assert](#test-anatomy-arrange-act-assert)
+* [Testing Error Cases](#testing-error-cases)
+* [Testing with Real Database (Integration Tests)](#testing-with-real-database-integration-tests)
+* [Using Fixtures vs Creating Data Inline](#using-fixtures-vs-creating-data-inline)
+* [Debugging a Failing Test](#debugging-a-failing-test)
+* [Common Assertions](#common-assertions)
+* [Test File Structure](#test-file-structure)
+* [conftest.py: Shared Fixtures](#conftestpy-shared-fixtures)
+* [Running Tests in Bulk](#running-tests-in-bulk)
+* [Tips for Good Tests](#tips-for-good-tests)
+* [Example: A Complete Test File](#example-a-complete-test-file)
 
 ---
 
-## The Big Picture
-
-Data flows through the application in one direction: from HTTP request to response. Each layer has a single responsibility, which keeps the code testable, reusable, and easy to change:
-
-```mermaid
-flowchart TD
-    Req["HTTP Request (JSON)"] --> Route["Route Handler (FastAPI)<br/>• Receives input<br/>• Delegates to service"]
-    Route --> Svc["Service (Business Logic)<br/>• Validates rules<br/>• Calls repositories via UnitOfWork"]
-    Svc --> UoW["UnitOfWork (Transaction Control)<br/>• Manages database session and commit/rollback"]
-    UoW --> Repo["Repository (Database Queries)<br/>• Executes SQL via ORM<br/>• Returns ORM objects"]
-    Repo --> ORM["ORM Model (Database Row)<br/>• Carries session state<br/>• Converts to DTO"]
-    ORM --> DTO["DTO (Domain Data Transfer)<br/>• Clean, independent copy<br/>• Converts to Schema"]
-    DTO --> Schema["Schema (HTTP Contract)<br/>• Validates output<br/>• Serializes to JSON"]
-    Schema --> Res["HTTP Response (JSON)"]
-```
-
-**Key Principle:** Each layer only communicates with the layer directly above or below it.
-
----
-
-## Example: Message Bookmarks
-
-This guide builds a simple feature: users can bookmark messages to save them for later. This example covers all essential patterns: reading, creating, deleting, and dependency wiring.
-
-* `GET /bookmarks` — List bookmarks for the authenticated user
-* `POST /bookmarks` — Create a bookmark
-* `DELETE /bookmarks/{bookmark_id}` — Remove a bookmark
-
-The same flow applies to any new route.
-
----
-
-## Step 1: Database Model
-
-Define the database model first. This establishes what data is stored and its relationships.
-
-**File:** `src/app/domains/messaging/models.py`
-
-Add this class to the file (alongside existing models like `Message`):
-
-```python
-from datetime import UTC, datetime
-import uuid
-from sqlalchemy import ForeignKey
-from sqlalchemy.orm import Mapped, mapped_column
-
-class MessageBookmark(Base):
-    """A message saved by a user for later reference."""
-
-    __tablename__ = "message_bookmarks"
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
-    message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(UTC))
-    updated_at: Mapped[datetime] = mapped_column(
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
-    )
-```
-
-**Why these fields?**
-* `id`: Every row needs a unique identifier for deletion.
-* `user_id`: Who owns this bookmark (enforced by the foreign key).
-* `message_id`: Which message was bookmarked.
-* `created_at` / `updated_at`: Audit trail; useful for sorting.
-
-**What's happening:**
-`Mapped[uuid.UUID]` tells SQLAlchemy the column type. `ForeignKey(...)` ensures that only existing messages and users can be bookmarked. `Base` is the SQLAlchemy declarative base already in use.
-
----
-
-## Step 2: Repository
-
-The repository handles database queries for bookmarks. It's a method on the `UnitOfWork`, so other layers access bookmarks through the UoW.
-
-**File:** `src/app/domains/uow.py`
-
-Add a bookmarks repository to the `UnitOfWork` class (where users, messages, etc. already exist):
-
-```python
-class UnitOfWork:
-    """Manages all repositories for one request."""
-
-    def __init__(self, session: AsyncSession, tenant: UUID):
-        self.session = session
-        self.tenant = tenant
-        self.users = UserRepository(session, tenant)
-        self.messages = MessageRepository(session, tenant)
-        self.bookmarks = BookmarkRepository(session, tenant)  # <- Added
-```
-
-Now add the `BookmarkRepository` class to the messaging module's repository file. Create the file if it doesn't exist:
-
-**File:** `src/app/domains/messaging/repository.py`
-
-```python
-from typing import Sequence
-import uuid
-from sqlalchemy import select, delete
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.domains.messaging.models import MessageBookmark
-
-class BookmarkRepository:
-    """Database access for message bookmarks."""
-
-    def __init__(self, session: AsyncSession, tenant: UUID):
-        self.session = session
-        self.tenant = tenant
-
-    async def list_for_user(self, user_id: uuid.UUID) -> Sequence[MessageBookmark]:
-        """Fetch all bookmarks for a user, newest first."""
-        stmt = (
-            select(MessageBookmark)
-            .where(MessageBookmark.user_id == user_id)
-            .order_by(MessageBookmark.created_at.desc())
-        )
-        result = await self.session.execute(stmt)
-        return result.scalars().all()
-
-    async def add(self, bookmark: MessageBookmark) -> MessageBookmark:
-        """Create a bookmark."""
-        self.session.add(bookmark)
-        await self.session.flush()
-        return bookmark
-
-    async def get(self, bookmark_id: uuid.UUID) -> MessageBookmark | None:
-        """Fetch one bookmark by id."""
-        return await self.session.get(MessageBookmark, bookmark_id)
-
-    async def remove(self, bookmark: MessageBookmark) -> None:
-        """Delete a bookmark."""
-        await self.session.delete(bookmark)
-```
-
-**Pattern note:**
-Every repository method is async (uses `await`). `select()` builds queries. `order_by(created_at.desc())` sorts them. `flush()` pushes the change to the database but doesn't commit yet — the service decides when to commit.
-
----
-
-## Step 3: DTO (Data Transfer Object)
-
-DTOs are how the domain layer (service) talks to the HTTP layer (route). They're plain Python objects — no database state, no dependencies. They carry data between layers.
-
-**File:** `src/app/domains/messaging/dto.py`
-
-Add a DTO for a bookmark view:
-
-```python
-from datetime import datetime
-from dataclasses import dataclass
-import uuid
-from app.domains.messaging.models import MessageBookmark
-
-@dataclass
-class BookmarkView:
-    """A bookmark as the domain layer sees it."""
-
-    id: uuid.UUID
-    user_id: uuid.UUID
-    message_id: uuid.UUID
-    created_at: datetime
-
-    @classmethod
-    def from_entity(cls, bookmark: MessageBookmark) -> BookmarkView:
-        """Build from an ORM object."""
-        return cls(
-            id=bookmark.id,
-            user_id=bookmark.user_id,
-            message_id=bookmark.message_id,
-            created_at=bookmark.created_at,
-        )
-```
-
-**Why a separate DTO?**
-The ORM object carries database session state and can trigger lazy-loading unexpectedly. The DTO is a clean, independent snapshot. If the database schema changes, the model and conversion logic update without breaking routes or services.
-
----
-
-## Step 4: Schemas (HTTP Contract)
-
-Schemas define what the API sends and receives. They're Pydantic models that validate input and serialize output to JSON.
-
-**File:** `src/app/api/v1/schemas/messaging.py`
-
-Add response and input schemas:
-
-```python
-from datetime import datetime
-from typing import Annotated
-import uuid
-from pydantic import BaseModel, ConfigDict, Field
-from app.domains.messaging.dto import BookmarkView
-
-class BookmarkRead(BaseModel):
-    """A bookmark in the HTTP response."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    user_id: uuid.UUID
-    message_id: uuid.UUID
-    created_at: datetime
-
-    @classmethod
-    def from_view(cls, view: BookmarkView) -> BookmarkRead:
-        """Convert DTO to HTTP response."""
-        return cls(
-            id=view.id,
-            user_id=view.user_id,
-            message_id=view.message_id,
-            created_at=view.created_at,
-        )
-
-class BookmarkCreate(BaseModel):
-    """Input for creating a bookmark."""
-
-    message_id: uuid.UUID = Field(description="The message to bookmark.")
-```
-
-**Validation in action:**
-When a client sends a `POST` with `{"message_id": "not-a-uuid"}`, Pydantic rejects it with a `422 Unprocessable Entity`. When the route returns a `BookmarkRead`, Pydantic serializes it to JSON and sets the response headers.
-
----
-
-## Step 5: Service (Business Logic)
-
-The service implements business logic for the feature. It doesn't know about HTTP or raw SQL — it only knows about domain models, validation, and workflows.
-
-**File:** `src/app/domains/messaging/service.py`
-
-Add bookmark methods to the `MessageService` class:
-
-```python
-class MessageService:
-    """Browsing and managing messages."""
-
-    def __init__(self, uow: UnitOfWork, principal: Principal) -> None:
-        self.uow = uow
-        self.principal = principal
-
-    async def list_my_bookmarks(self) -> list[BookmarkView]:
-        """List messages I've bookmarked, newest first."""
-        bookmarks = await self.uow.bookmarks.list_for_user(
-            self.principal.user_id
-        )
-        return [BookmarkView.from_entity(b) for b in bookmarks]
-
-    async def create_bookmark(self, message_id: uuid.UUID) -> BookmarkView:
-        """Bookmark a message for later reference."""
-        # Verify the message exists
-        message = await self.uow.messages.get(message_id)
-        if message is None:
-            raise NotFoundError("Message not found.", details={"message_id": str(message_id)})
-
-        # Check if already bookmarked
-        existing = await self.uow.bookmarks.get_for_user_and_message(
-            self.principal.user_id, message_id
-        )
-        if existing is not None:
-            raise ConflictError(
-                "You've already bookmarked this message.",
-                details={"message_id": str(message_id)},
-            )
-
-        async with self.uow.transaction():
-            bookmark = await self.uow.bookmarks.add(
-                MessageBookmark(
-                    user_id=self.principal.user_id,
-                    message_id=message_id,
-                )
-            )
-        return BookmarkView.from_entity(bookmark)
-
-    async def delete_bookmark(self, bookmark_id: uuid.UUID) -> None:
-        """Remove a bookmark."""
-        bookmark = await self._require_bookmark(bookmark_id)
-        async with self.uow.transaction():
-            await self.uow.bookmarks.remove(bookmark)
-
-    async def _require_bookmark(self, bookmark_id: uuid.UUID) -> MessageBookmark:
-        """Fetch a bookmark, or raise NotFoundError."""
-        bookmark = await self.uow.bookmarks.get(bookmark_id)
-        if bookmark is None or bookmark.user_id != self.principal.user_id:
-            raise NotFoundError("Bookmark not found.", details={"bookmark_id": str(bookmark_id)})
-        return bookmark
-```
-
-**Transaction control:**
-`async with self.uow.transaction():` wraps write operations. On an unhandled exception, it rolls back automatically. On clean exit, it commits.
-
-**Also update the repository:**
-The service calls `get_for_user_and_message()`. Add this method to `BookmarkRepository` in `src/app/domains/messaging/repository.py`:
-
-```python
-async def get_for_user_and_message(
-    self, user_id: uuid.UUID, message_id: uuid.UUID
-) -> MessageBookmark | None:
-    """Fetch a bookmark by user and message, or None if not found."""
-    stmt = select(MessageBookmark).where(
-        MessageBookmark.user_id == user_id,
-        MessageBookmark.message_id == message_id,
-    )
-    result = await self.session.execute(stmt)
-    return result.scalar_one_or_none()
-```
-
----
-
-## Step 6: Dependency Injection
-
-This is where FastAPI resolves and injects dependencies when routes execute.
-
-**File:** `src/app/api/deps.py`
-
-The `MessageService` is already wired up. If this were a brand new service, it would be configured like this:
-
-```python
-def get_message_service(
-    uow: UowDep,
-    principal: CurrentPrincipal,
-) -> MessageService:
-    """Browsing and managing messages."""
-    return MessageService(uow, principal)
-
-MessageServiceDep = Annotated[MessageService, Depends(get_message_service)]
-```
-
-*In unit/integration tests, `get_message_service` can be overridden via `app.dependency_overrides` with a mock or test instance.*
-
----
-
-## Step 7: Route (HTTP Endpoint)
-
-Routes are kept thin: parse inputs, call service methods, and return serialized response schemas.
-
-**File:** `src/app/api/v1/routes/messages.py`
-
-```python
-import uuid
-from fastapi import APIRouter, status
-from app.api.deps import MessageServiceDep
-from app.api.v1.schemas.messaging import BookmarkRead, BookmarkCreate
-
-router = APIRouter(prefix="/bookmarks", tags=["messaging"])
-
-@router.get(
-    "",
-    response_model=list[BookmarkRead],
-    summary="List my bookmarked messages",
-)
-async def list_my_bookmarks(service: MessageServiceDep) -> list[BookmarkRead]:
-    return [
-        BookmarkRead.from_view(view)
-        for view in await service.list_my_bookmarks()
-    ]
-
-@router.post(
-    "",
-    response_model=BookmarkRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Bookmark a message",
-)
-async def create_bookmark(
-    body: BookmarkCreate, service: MessageServiceDep
-) -> BookmarkRead:
-    view = await service.create_bookmark(body.message_id)
-    return BookmarkRead.from_view(view)
-
-@router.delete(
-    "/{bookmark_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    summary="Remove a bookmark",
-)
-async def delete_bookmark(
-    bookmark_id: uuid.UUID, service: MessageServiceDep
-) -> None:
-    await service.delete_bookmark(bookmark_id)
-```
-
-**Status codes:**
-* `200 OK` (default): Successful GET or mutations returning updated resources.
-* `201 Created`: Resource successfully created.
-* `204 No Content`: Successful DELETE with no response body.
-
-**Wire router into the application:**
-In `src/app/main.py`:
-
-```python
-from app.api.v1.routes import messages
-
-app.include_router(messages.router)
-```
-
----
-
-## Testing It Out
-
-Start the local server:
+## Quick Start
 
 ```bash
-uvicorn src.app.main:app --reload
+# Run all tests
+pytest
+
+# Run tests in one file
+pytest tests/unit/domains/messaging/test_service.py
+
+# Run one test
+pytest tests/unit/domains/messaging/test_service.py::test_create_bookmark
+
+# Run with verbose output (shows print statements)
+pytest -v -s
+
+# Run and stop at first failure
+pytest -x
+
+# Run only recently failed tests
+pytest --lf
 ```
 
-Test endpoints using `curl` or access the auto-generated Swagger documentation at `http://localhost:8000/docs`:
+---
 
-```bash
-# Create a bookmark
-curl -X POST http://localhost:8000/bookmarks \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer TOKEN" \
-  -d '{"message_id": "550e8400-e29b-41d4-a716-446655440000"}'
+## Writing Your First Test
 
-# List bookmarks
-curl http://localhost:8000/bookmarks \
-  -H "Authorization: Bearer TOKEN"
-
-# Delete a bookmark
-curl -X DELETE http://localhost:8000/bookmarks/550e8400-e29b-41d4-a716-446655440000 \
-  -H "Authorization: Bearer TOKEN"
-```
-
-### Writing Automated Tests
+### Step 1: Create the Test File
 
 **File:** `tests/unit/domains/messaging/test_bookmarks.py`
 
 ```python
 import pytest
+from unittest.mock import AsyncMock, MagicMock
+from app.domains.messaging.service import MessageService
+from app.core.errors import NotFoundError
+```
+
+### Step 2: Create Fixtures for Dependencies
+
+A fixture is a reusable test object. Instead of recreating setup logic in every test, define it once:
+
+```python
+@pytest.fixture
+def mock_uow():
+    """Mock the UnitOfWork so we don't need a database."""
+    uow = MagicMock()
+    uow.bookmarks = AsyncMock()
+    uow.messages = AsyncMock()
+    return uow
+
+@pytest.fixture
+def principal():
+    """A fake authenticated principal for testing."""
+    return MagicMock(user_id="test-user-123", tenant="test-tenant-456")
+
+@pytest.fixture
+def service(mock_uow, principal):
+    """Create a MessageService with mocked dependencies."""
+    return MessageService(mock_uow, principal)
+```
+
+### Step 3: Write the Test Case
+
+```python
+@pytest.mark.asyncio
+async def test_create_bookmark_success(service, mock_uow):
+    """Test that creating a bookmark works when the message exists."""
+    
+    # 1. Arrange: Configure mocks with expected return values
+    mock_message = MagicMock(id="msg-123")
+    mock_uow.messages.get.return_value = mock_message
+    mock_uow.bookmarks.get_for_user_and_message.return_value = None
+    mock_uow.bookmarks.add.return_value = MagicMock(
+        id="bookmark-123",
+        user_id="test-user-123",
+        message_id="msg-123",
+    )
+    
+    # 2. Act: Call the service method
+    result = await service.create_bookmark("msg-123")
+    
+    # 3. Assert: Validate return values
+    assert result.message_id == "msg-123"
+    assert result.user_id == "test-user-123"
+    
+    # 4. Verify: Validate internal interactions
+    mock_uow.messages.get.assert_called_once_with("msg-123")
+```
+
+---
+
+## Running the Test
+
+Execute the targeted test:
+
+```bash
+pytest tests/unit/domains/messaging/test_bookmarks.py::test_create_bookmark_success
+```
+
+**Expected output:**
+
+```text
+tests/unit/domains/messaging/test_bookmarks.py::test_create_bookmark_success PASSED
+```
+
+---
+
+## Test Anatomy: Arrange-Act-Assert
+
+Every unit and integration test follows this standard three-phase structure:
+
+```python
+@pytest.mark.asyncio
+async def test_something(service, mock_uow):
+    # ARRANGE: Set up initial state and mock returns
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    
+    # ACT: Execute the code under test
+    result = await service.create_bookmark("msg-123")
+    
+    # ASSERT: Verify output and state changes
+    assert result.message_id == "msg-123"
+```
+
+---
+
+## Testing Error Cases
+
+```python
+@pytest.mark.asyncio
+async def test_create_bookmark_message_not_found(service, mock_uow):
+    """Test that an error is raised if the target message doesn't exist."""
+    
+    # ARRANGE: Mock repository returning None (message not found)
+    mock_uow.messages.get.return_value = None
+    
+    # ACT & ASSERT: Expect specific domain exception
+    with pytest.raises(NotFoundError) as exc_info:
+        await service.create_bookmark("nonexistent")
+    
+    # Validate error details
+    assert "Message not found" in str(exc_info.value)
+```
+
+---
+
+## Testing with Real Database (Integration Tests)
+
+Integration tests verify SQL generation, transaction rollbacks, and database constraints against a real database instance instead of mocks.
+
+**File:** `tests/integration/test_bookmark_repository.py`
+
+```python
+import uuid
+import pytest
+from app.domains.messaging.repository import BookmarkRepository
+from app.domains.messaging.models import MessageBookmark, Message, User
+
+@pytest.fixture
+async def db_session():
+    """Get a real database session for testing.
+    
+    The conftest.py fixture handles transaction rollback/cleanup automatically.
+    """
+    async with get_async_session() as session:
+        yield session
+
+@pytest.mark.asyncio
+async def test_list_bookmarks_ordered_by_date(db_session):
+    """Test that bookmarks are returned newest first."""
+    
+    # ARRANGE: Seed test rows into the database
+    user = User(id=uuid.uuid4(), email="test@example.com", full_name="Test")
+    message1 = Message(id=uuid.uuid4(), content="First")
+    message2 = Message(id=uuid.uuid4(), content="Second")
+    
+    db_session.add_all([user, message1, message2])
+    await db_session.commit()
+    
+    bookmark1 = MessageBookmark(user_id=user.id, message_id=message1.id)
+    bookmark2 = MessageBookmark(user_id=user.id, message_id=message2.id)
+    db_session.add_all([bookmark1, bookmark2])
+    await db_session.commit()
+    
+    # ACT: Query via the repository
+    repo = BookmarkRepository(db_session, user.tenant)
+    results = await repo.list_for_user(user.id)
+    
+    # ASSERT: Validate sort ordering
+    assert len(results) == 2
+    assert results[0].id == bookmark2.id  # Newest record
+    assert results[1].id == bookmark1.id  # Oldest record
+```
+
+> **Key Rule:** Unit tests use `mock_uow` (fast, in-memory isolation); integration tests use `db_session` (real database, schema validation).
+
+---
+
+## Using Fixtures vs Creating Data Inline
+
+### Option 1: Fixture (Reusable)
+*Use when multiple tests require the exact same baseline data.*
+
+```python
+@pytest.fixture
+def user():
+    return User(id=uuid.uuid4(), email="test@example.com", full_name="Test")
+
+@pytest.mark.asyncio
+async def test_one(db_session, user):
+    ...
+
+@pytest.mark.asyncio
+async def test_two(db_session, user):
+    ...
+```
+
+### Option 2: Inline Setup (Explicit)
+*Use when a test requires unique variations or when explicit context in the test body aids readability.*
+
+```python
+@pytest.mark.asyncio
+async def test_something(db_session):
+    user = User(id=uuid.uuid4(), email="test@example.com", full_name="Test")
+    db_session.add(user)
+    await db_session.commit()
+    
+    # Test implementation...
+```
+
+---
+
+## Debugging a Failing Test
+
+### 1. Run Verbose Mode
+```bash
+pytest tests/unit/domains/messaging/test_bookmarks.py::test_create_bookmark_success -v
+```
+
+### 2. Print Debugging
+Add print statements and pass `-s` to prevent pytest from capturing stdout:
+
+```python
+@pytest.mark.asyncio
+async def test_create_bookmark_success(service, mock_uow):
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    
+    result = await service.create_bookmark("msg-123")
+    
+    print(f"Result: {result}")
+    print(f"Result type: {type(result)}")
+    assert result.message_id == "msg-123"
+```
+
+```bash
+pytest tests/unit/domains/messaging/test_bookmarks.py::test_create_bookmark_success -v -s
+```
+
+### 3. Interactive Debugger (`breakpoint()`)
+
+```python
+@pytest.mark.asyncio
+async def test_create_bookmark_success(service, mock_uow):
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    
+    breakpoint()  # Execution pauses here
+    
+    result = await service.create_bookmark("msg-123")
+    assert result.message_id == "msg-123"
+```
+
+Run with standard IO enabled:
+
+```bash
+pytest tests/unit/domains/messaging/test_bookmarks.py::test_create_bookmark_success -v -s
+```
+
+**Common Pdb Commands:**
+* `n` — Execute next line
+* `s` — Step into current function
+* `c` — Continue execution until next breakpoint
+* `p <variable>` — Print variable value
+* `pp <expression>` — Pretty-print expression
+
+### 4. Inspect Mock Call History
+
+```python
+@pytest.mark.asyncio
+async def test_create_bookmark_success(service, mock_uow):
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    
+    result = await service.create_bookmark("msg-123")
+    
+    # Inspect all arguments passed to mocks
+    print(mock_uow.messages.get.call_args_list)
+    print(mock_uow.bookmarks.add.call_args_list)
+```
+
+---
+
+## Common Assertions
+
+```python
+# Equality
+assert result == expected
+assert result.id == "123"
+
+# Type validation
+assert isinstance(result, BookmarkView)
+
+# Collection inclusion
+assert "error" in error_message
+assert result in expected_list
+
+# Mock call verification
+mock_uow.messages.get.assert_called_once_with("msg-123")
+mock_uow.messages.get.assert_not_called()
+assert mock_uow.messages.get.call_count == 2
+
+# Exception validation
+with pytest.raises(NotFoundError):
+    await service.create_bookmark("nonexistent")
+
+# None checks
+assert result is None
+assert result is not None
+```
+
+---
+
+## Test File Structure
+
+```text
+tests/
+├── unit/                           # Fast execution, fully mocked dependencies
+│   └── domains/
+│       └── messaging/
+│           ├── test_service.py     # Unit tests for MessageService
+│           ├── test_repository.py  # Unit tests for BookmarkRepository
+│           └── test_models.py      # Unit tests for domain models
+│
+├── integration/                    # Slower execution, connects to test database
+│   ├── test_message_flow.py
+│   └── test_bookmark_queries.py
+│
+├── factories/                      # Reusable factory-boy / model generators
+│   ├── __init__.py
+│   └── messaging.py
+│
+├── conftest.py                     # Root-level shared fixtures
+└── fixtures/                       # Static seed data (SQL, JSON)
+    └── messages.sql
+```
+
+---
+
+## conftest.py: Shared Fixtures
+
+Fixtures defined in `conftest.py` are automatically discovered by pytest without needing explicit imports.
+
+**File:** `tests/conftest.py`
+
+```python
+import asyncio
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from app.core.database import Base
+
+@pytest.fixture(scope="session")
+def event_loop():
+    """Create an instance of the default event loop for each test case."""
+    loop = asyncio.get_event_loop_policy().new_event_loop()
+    yield loop
+    loop.close()
+
+@pytest.fixture
+async def db_session():
+    """Create a fresh in-memory database session for each integration test."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    
+    async with async_session() as session:
+        yield session
+    
+    await engine.dispose()
+```
+
+---
+
+## Running Tests in Bulk
+
+```bash
+# Run the complete test suite
+pytest
+
+# Run all unit tests only
+pytest tests/unit/
+
+# Run tests matching a keyword expression
+pytest -k bookmark
+
+# Identify the 10 slowest test executions
+pytest --durations=10
+
+# Generate HTML code coverage report
+pytest --cov=src/app --cov-report=html
+# Open htmlcov/index.html to view coverage breakdown
+```
+
+---
+
+## Tips for Good Tests
+
+* **Target one assertion concept per test:** Tests should fail for a single clear reason.
+* **Use descriptive test names:** `test_create_bookmark_duplicate_raises_conflict` is significantly easier to triage than `test_bookmark_2`.
+* **Rely on fixtures over class-based setup:** Pytest fixtures are composable, explicitly scoped, and avoid hidden inheritance state.
+* **Keep tests strictly independent:** Never rely on state mutation from a previous test run.
+* **Mock external boundaries, not the subject under test:**
+  ```python
+  # Correct: Mock the dependency (repository/UoW)
+  service = MessageService(mock_uow, principal)
+  result = await service.create_bookmark("msg-123")
+
+  # Incorrect: Mocking the service under test invalidates the test logic
+  service = MagicMock()
+  result = service.create_bookmark("msg-123")
+  ```
+
+---
+
+## Example: A Complete Test File
+
+**File:** `tests/unit/domains/messaging/test_service.py`
+
+```python
+import pytest
+from unittest.mock import AsyncMock, MagicMock
 from app.domains.messaging.service import MessageService
 from app.core.errors import NotFoundError, ConflictError
 
-@pytest.mark.asyncio
-async def test_create_bookmark(message_service, message_factory):
-    message = message_factory()
-    bookmark = await message_service.create_bookmark(message.id)
-    assert bookmark.message_id == message.id
-    assert bookmark.user_id == message_service.principal.user_id
+@pytest.fixture
+def mock_uow():
+    uow = MagicMock()
+    uow.bookmarks = AsyncMock()
+    uow.messages = AsyncMock()
+    return uow
+
+@pytest.fixture
+def principal():
+    return MagicMock(user_id="user-123", tenant="tenant-456")
+
+@pytest.fixture
+def service(mock_uow, principal):
+    return MessageService(mock_uow, principal)
+
+# ----------------------------------------------------------------------
+# Happy Path Tests
+# ----------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_cannot_bookmark_twice(message_service, message_factory):
-    message = message_factory()
-    await message_service.create_bookmark(message.id)
+async def test_create_bookmark_success(service, mock_uow):
+    """Creating a bookmark succeeds when target message exists."""
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    mock_uow.bookmarks.get_for_user_and_message.return_value = None
+    mock_uow.bookmarks.add.return_value = MagicMock(
+        id="bm-123",
+        user_id="user-123",
+        message_id="msg-123",
+    )
+    
+    result = await service.create_bookmark("msg-123")
+    
+    assert result.message_id == "msg-123"
+
+@pytest.mark.asyncio
+async def test_list_my_bookmarks(service, mock_uow):
+    """Listing bookmarks returns records scoped to the requesting user."""
+    bookmarks = [
+        MagicMock(id="bm-1", user_id="user-123"),
+        MagicMock(id="bm-2", user_id="user-123"),
+    ]
+    mock_uow.bookmarks.list_for_user.return_value = bookmarks
+    
+    result = await service.list_my_bookmarks()
+    
+    assert len(result) == 2
+
+# ----------------------------------------------------------------------
+# Error Handling Tests
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_create_bookmark_message_not_found(service, mock_uow):
+    """Creating bookmark fails if the message record does not exist."""
+    mock_uow.messages.get.return_value = None
+    
+    with pytest.raises(NotFoundError):
+        await service.create_bookmark("nonexistent")
+
+@pytest.mark.asyncio
+async def test_create_bookmark_duplicate_raises_conflict(service, mock_uow):
+    """Creating a duplicate bookmark raises ConflictError."""
+    mock_uow.messages.get.return_value = MagicMock(id="msg-123")
+    mock_uow.bookmarks.get_for_user_and_message.return_value = MagicMock()
+    
     with pytest.raises(ConflictError):
-        await message_service.create_bookmark(message.id)
-
-@pytest.mark.asyncio
-async def test_list_my_bookmarks(message_service, message_factory):
-    msg1 = message_factory()
-    msg2 = message_factory()
-    await message_service.create_bookmark(msg1.id)
-    await message_service.create_bookmark(msg2.id)
-    bookmarks = await message_service.list_my_bookmarks()
-    assert len(bookmarks) == 2
+        await service.create_bookmark("msg-123")
 ```
 
----
+### Execution Output
 
-## Checklist: Did You Cover Everything?
-
-* [x] **Database Model** in `models.py` — Table definitions and relationships
-* [x] **Repository** in `repository.py` — DB access queries
-* [x] **DTO** in `dto.py` — Domain data boundary
-* [x] **Schemas** in `schemas/` — HTTP request/response validation contracts
-* [x] **Service** in `service.py` — Business rules and transaction orchestration
-* [x] **Dependencies** in `deps.py` — FastAPI service injection
-* [x] **Routes** in `routes/` — HTTP route definitions and status codes
-* [x] **Router Mounting** in `main.py` — App inclusion
-* [x] **Automated Tests** — Unit and integration tests
-
----
-
-## Common Patterns & Gotchas
-
-### Pagination
-For endpoints returning collections, use the standard pagination wrapper:
-
-```python
-# Service layer
-async def list_my_bookmarks_page(self, page: PageParams) -> Paginated[BookmarkView]:
-    result = await self.uow.bookmarks.list_for_user_page(
-        self.principal.user_id, page
-    )
-    return Paginated(
-        items=[BookmarkView.from_entity(b) for b in result.items],
-        total=result.total,
-        params=result.params,
-    )
-
-# Route layer
-@router.get("", response_model=Page[BookmarkRead])
-async def list_my_bookmarks(
-    service: MessageServiceDep,
-    page: PageParamsDep,
-) -> Page[BookmarkRead]:
-    paginated = await service.list_my_bookmarks_page(page)
-    return Page(
-        items=[BookmarkRead.from_view(v) for v in paginated.items],
-        total=paginated.total,
-        limit=paginated.params.limit,
-        offset=paginated.params.offset,
-    )
+```bash
+pytest tests/unit/domains/messaging/test_service.py -v
 ```
 
-### Tenant Isolation
-Filter by tenant context across all repositories:
+```text
+tests/unit/domains/messaging/test_service.py::test_create_bookmark_success PASSED
+tests/unit/domains/messaging/test_service.py::test_list_my_bookmarks PASSED
+tests/unit/domains/messaging/test_service.py::test_create_bookmark_message_not_found PASSED
+tests/unit/domains/messaging/test_service.py::test_create_bookmark_duplicate_raises_conflict PASSED
 
-```python
-async def list_for_user(self, user_id: uuid.UUID) -> Sequence[MessageBookmark]:
-    stmt = (
-        select(MessageBookmark)
-        .where(
-            MessageBookmark.user_id == user_id,
-            MessageBookmark.tenant == self.tenant,  # <- Always enforce tenant isolation
-        )
-        .order_by(MessageBookmark.created_at.desc())
-    )
-    result = await self.session.execute(stmt)
-    return result.scalars().all()
-```
-
-### Error Handling
-Raise core domain exceptions directly in services. FastAPI exception handlers will map them to HTTP responses:
-
-```python
-# In service layer:
-if not message:
-    raise NotFoundError("Message not found.", details={"message_id": str(message_id)})
-```
-
-### Transactions
-Wrap database writes in transactions; omit transaction blocks for pure reads:
-
-```python
-# Write: explicitly wrapped
-async with self.uow.transaction():
-    bookmark = await self.uow.bookmarks.add(...)
-
-# Read: unwrapped
-bookmarks = await self.uow.bookmarks.list_for_user(...)
+====== 4 passed in 0.05s ======
 ```
